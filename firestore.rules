@@ -1,0 +1,164 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structures:
+//
+// Collection: users/{userId}/expenses/{expenseId}
+// Document ID: Auto-generated expense document ID
+// Fields:
+//   - amount: number (required, > 0 && <= 100000000) - Expense amount
+//   - merchant: string (required, 1..120 chars) - Merchant or title
+//   - category: string (optional, 0..40 chars) - Category identifier
+//   - paymentMethod: string (optional, 0..40 chars) - Payment method label
+//   - date: string (optional, YYYY-MM-DD format) - Local expense date
+//   - note: string (optional, 0..140 chars) - Optional expense note
+//   - createdAtClient: int (optional, immutable) - Client creation epoch ms
+//   - timestamp: timestamp (required on create == request.time, immutable on update) - Server creation time
+//   - updatedAt: timestamp (optional on update only, == request.time) - Server update time
+//
+// Document: users/{userId}/settings/preferences
+// Document ID: Fixed literal 'preferences'
+// Fields:
+//   - monthlyBudget: number (required, >= 0 && <= 1000000000) - Monthly spending budget
+//   - currency: string (required, one of 'INR', 'USD', 'EUR', 'GBP') - Preferred currency code
+//   - updatedAt: timestamp (required, == request.time) - Server update time
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if user owns the path resource
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Validate required fields exist in the resulting document
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate that the document contains only allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate string field length bounds
+    function validStringLength(field, minLen, maxLen) {
+      return request.resource.data[field] is string &&
+             request.resource.data[field].size() >= minLen &&
+             request.resource.data[field].size() <= maxLen;
+    }
+
+    // Validate optional string field (if present, must be string within bounds)
+    function isValidOptionalString(field, minLen, maxLen) {
+      return !(field in request.resource.data) ||
+             validStringLength(field, minLen, maxLen);
+    }
+
+    // Validate that immutable fields are not modified, added, or removed on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update)
+    // ===============================================================
+
+    function isValidExpense(data) {
+      return hasRequiredFields(['amount', 'merchant']) &&
+             data.amount is number &&
+             data.amount > 0 &&
+             data.amount <= 100000000 &&
+             validStringLength('merchant', 1, 120) &&
+             isValidOptionalString('category', 0, 40) &&
+             isValidOptionalString('paymentMethod', 0, 40) &&
+             (!('date' in data) ||
+              (data.date is string && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$'))) &&
+             isValidOptionalString('note', 0, 140) &&
+             (!('createdAtClient' in data) || data.createdAtClient is int);
+    }
+
+    function isValidPreferences(data) {
+      return hasOnlyAllowedFields(['monthlyBudget', 'currency', 'updatedAt']) &&
+             hasRequiredFields(['monthlyBudget', 'currency', 'updatedAt']) &&
+             data.monthlyBudget is number &&
+             data.monthlyBudget >= 0 &&
+             data.monthlyBudget <= 1000000000 &&
+             data.currency in ['INR', 'USD', 'EUR', 'GBP'] &&
+             data.updatedAt == request.time;
+    }
+
+    // ===============================================================
+    // Collection & Document Rules
+    // ===============================================================
+
+    match /users/{userId} {
+      // User-scoped expenses subcollection
+      match /expenses/{expenseId} {
+        allow read, delete: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         hasOnlyAllowedFields([
+                           'amount',
+                           'merchant',
+                           'category',
+                           'paymentMethod',
+                           'date',
+                           'note',
+                           'createdAtClient',
+                           'timestamp'
+                         ]) &&
+                         hasRequiredFields(['amount', 'merchant', 'timestamp']) &&
+                         isValidExpense(request.resource.data) &&
+                         request.resource.data.timestamp == request.time;
+
+        allow update: if isOwner(userId) &&
+                         hasOnlyAllowedFields([
+                           'amount',
+                           'merchant',
+                           'category',
+                           'paymentMethod',
+                           'date',
+                           'note',
+                           'createdAtClient',
+                           'timestamp',
+                           'updatedAt'
+                         ]) &&
+                         isValidExpense(request.resource.data) &&
+                         areImmutableFieldsUnchanged(['createdAtClient']) &&
+                         (!('timestamp' in resource.data) ||
+                          request.resource.data.timestamp == resource.data.timestamp) &&
+                         ('timestamp' in resource.data ||
+                          !('timestamp' in request.resource.data) ||
+                          request.resource.data.timestamp == request.time) &&
+                         (!('updatedAt' in request.resource.data) ||
+                          request.resource.data.updatedAt == request.time);
+      }
+
+      // User-scoped preferences document
+      match /settings/preferences {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidPreferences(request.resource.data);
+        allow update: if isOwner(userId) && isValidPreferences(request.resource.data);
+      }
+    }
+
+    // Default deny everything else
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
